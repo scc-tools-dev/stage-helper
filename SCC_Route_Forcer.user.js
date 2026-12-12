@@ -2,7 +2,7 @@
 // @name         Amazon Logistics - Stage + Route Forcer
 // @namespace    http://tampermonkey.net/
 // @author       Kevin
-// @version      5.26.1
+// @version      5.27.0
 // @description  Route scanning with persistent scan criteria, package-type filtering, sortable/filterable learned Stage locations, corrected live stow progress, masthead visibility controls, native Route Details TBA hyperlinks, TBA QR and associate-photo hover tools, and optional Force Assign tools for Amazon Logistics Stage.
 // @updateURL    https://raw.githubusercontent.com/scc-tools-dev/stage-helper/main/SCC_Route_Forcer.user.js
 // @downloadURL  https://raw.githubusercontent.com/scc-tools-dev/stage-helper/main/SCC_Route_Forcer.user.js
@@ -26,7 +26,7 @@
     const ROUTE_HOST = 'ui.pvsna.last-mile.amazon.dev';
     const PACKAGE_HOST = 'ui.package-summary-na.last-mile.amazon.dev';
 
-    const RF_MESSAGE_SOURCE = 'amazon-route-forcer-v5.26.1-api';
+    const RF_MESSAGE_SOURCE = 'amazon-route-forcer-v5.27.0-api';
 
     const PACKAGE_AGENT_POLL_MS = 100;
     const ROUTE_AGENT_POLL_MS = 100;
@@ -3356,6 +3356,88 @@
             }
         }
 
+        // ---- Timing alerts: long Duration and routes close to their Stage-by time -----------
+        const RF_DURATION_ALERT_MINUTES = 3;     // Duration at or above this turns red
+        const RF_AT_RISK_MINUTES = 15;           // this close to Stage-by time and not staged = At Risk
+
+        function rfParseDurationMinutes(text) {
+            const match = normalizeText(text).match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+            if (!match) return null;
+            if (match[3] !== undefined) return Number(match[1]) * 60 + Number(match[2]) + Number(match[3]) / 60; // h:mm:ss
+            return Number(match[1]) + Number(match[2]) / 60; // mm:ss
+        }
+
+        function rfMinutesUntil(clockText) {
+            const match = normalizeText(clockText).match(/(\d{1,2}):(\d{2})/);
+            if (!match) return null;
+            const now = new Date();
+            let diff = (Number(match[1]) * 60 + Number(match[2])) - (now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60);
+            if (diff < -12 * 60) diff += 24 * 60;
+            if (diff > 12 * 60) diff -= 24 * 60;
+            return diff;
+        }
+
+        function applyStageTimingAlerts(table, headers) {
+            const durationIndex = headers.findIndex(h => h.includes('duration'));
+            const stageTimeIndex = headers.findIndex(h => h.includes('stage time'));
+            const stageByIndex = headers.findIndex(h => h.includes('stage by'));
+            const statusIndex = headers.findIndex(h => h.replace(/[^a-z]/g, '') === 'status');
+
+            for (const row of table.querySelectorAll('tbody tr')) {
+                const cells = row.children;
+
+                // 1) Duration >= 3 min -> red
+                const durationCell = durationIndex >= 0 ? cells[durationIndex] : null;
+                if (durationCell) {
+                    const target = Array.from(durationCell.querySelectorAll('*')).find(el => !el.children.length && rfParseDurationMinutes(el.textContent) !== null) ||
+                        (rfParseDurationMinutes(durationCell.textContent) !== null ? durationCell : null);
+                    for (const el of durationCell.querySelectorAll('[data-rf-duration-alert]')) {
+                        if (el !== target) { el.style.removeProperty('color'); el.style.removeProperty('font-weight'); el.removeAttribute('data-rf-duration-alert'); }
+                    }
+                    if (target) {
+                        const minutes = rfParseDurationMinutes(target.textContent);
+                        if (minutes >= RF_DURATION_ALERT_MINUTES) {
+                            target.style.setProperty('color', '#d0021b', 'important');
+                            target.style.setProperty('font-weight', '700', 'important');
+                            target.setAttribute('data-rf-duration-alert', '1');
+                        } else if (target.hasAttribute('data-rf-duration-alert')) {
+                            target.style.removeProperty('color');
+                            target.style.removeProperty('font-weight');
+                            target.removeAttribute('data-rf-duration-alert');
+                        }
+                    }
+                }
+
+                // 2) Stage Time: At Risk / Late badge
+                const stageTimeCell = stageTimeIndex >= 0 ? cells[stageTimeIndex] : null;
+                if (!stageTimeCell) continue;
+                let badge = stageTimeCell.querySelector('[data-rf-risk]');
+                const status = statusIndex >= 0 && cells[statusIndex] ? normalizeText(cells[statusIndex].textContent).toLowerCase() : '';
+                const minutesLeft = stageByIndex >= 0 && cells[stageByIndex] ? rfMinutesUntil(cells[stageByIndex].textContent) : null;
+                let text = '';
+                let color = '';
+                if (minutesLeft !== null && status && status !== 'staged' && status !== 'departed') {
+                    if (minutesLeft < 0) { text = `⚠ LATE ${Math.ceil(-minutesLeft)}m`; color = '#d0021b'; }
+                    else if (minutesLeft <= RF_AT_RISK_MINUTES) { text = `⚠ AT RISK ${Math.floor(minutesLeft)}m`; color = '#e67700'; }
+                }
+                if (!text) {
+                    if (badge) badge.remove();
+                    continue;
+                }
+                if (!badge) {
+                    badge = document.createElement('span');
+                    badge.setAttribute('data-rf-risk', '1');
+                    Object.assign(badge.style, { marginLeft: '6px', fontSize: '11px', fontWeight: '700', whiteSpace: 'nowrap', padding: '1px 6px', borderRadius: '9px', color: '#fff' });
+                    stageTimeCell.appendChild(badge);
+                }
+                if (badge.textContent !== text) badge.textContent = text;
+                badge.style.background = color;
+                badge.title = minutesLeft < 0
+                    ? `Past the Stage-by time by ${Math.ceil(-minutesLeft)} minute(s) and not staged yet.`
+                    : `${Math.floor(minutesLeft)} minute(s) left until the Stage-by time.`;
+            }
+        }
+
         function applyReadyStatusColor() {
             ensureStatusColorStyle();
             for (const table of document.querySelectorAll('table')) {
@@ -3368,6 +3450,7 @@
                 if (associateIndex >= 0) {
                     try { colorAssociateNames(table, associateIndex); } catch (_) {}
                 }
+                try { applyStageTimingAlerts(table, headers); } catch (_) {}
                 if (statusIndex < 0) continue;
 
                 for (const row of table.querySelectorAll('tbody tr')) {
@@ -6156,7 +6239,7 @@
         setInterval(() => {
             const el = document.getElementById('rfDiagText');
             if (!el) return;
-            const text = `v5.26.1 · station ${getStationCode() || '?'} · API ok ${rfDiag.apiOk} / fail ${rfDiag.apiFail} · ${rfDiag.lastStep} · key ${rfDiag.keySource || '?'} · type col ${rfDiag.typeColumn} · checks ${stagePackageIssueCache.size}` +
+            const text = `v5.27.0 · station ${getStationCode() || '?'} · API ok ${rfDiag.apiOk} / fail ${rfDiag.apiFail} · ${rfDiag.lastStep} · key ${rfDiag.keySource || '?'} · type col ${rfDiag.typeColumn} · checks ${stagePackageIssueCache.size}` +
                 (rfDiag.lastError ? ` · last error: ${rfDiag.lastError}` : '');
             if (el.textContent !== text) el.textContent = text;
         }, 1000);
