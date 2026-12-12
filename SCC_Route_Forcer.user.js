@@ -2,7 +2,7 @@
 // @name         Amazon Logistics - Stage + Route Forcer
 // @namespace    http://tampermonkey.net/
 // @author       Kevin
-// @version      5.26.0
+// @version      5.26.1
 // @description  Route scanning with persistent scan criteria, package-type filtering, sortable/filterable learned Stage locations, corrected live stow progress, masthead visibility controls, native Route Details TBA hyperlinks, TBA QR and associate-photo hover tools, and optional Force Assign tools for Amazon Logistics Stage.
 // @updateURL    https://raw.githubusercontent.com/scc-tools-dev/stage-helper/main/SCC_Route_Forcer.user.js
 // @downloadURL  https://raw.githubusercontent.com/scc-tools-dev/stage-helper/main/SCC_Route_Forcer.user.js
@@ -26,7 +26,7 @@
     const ROUTE_HOST = 'ui.pvsna.last-mile.amazon.dev';
     const PACKAGE_HOST = 'ui.package-summary-na.last-mile.amazon.dev';
 
-    const RF_MESSAGE_SOURCE = 'amazon-route-forcer-v5.26.0-api';
+    const RF_MESSAGE_SOURCE = 'amazon-route-forcer-v5.26.1-api';
 
     const PACKAGE_AGENT_POLL_MS = 100;
     const ROUTE_AGENT_POLL_MS = 100;
@@ -3228,7 +3228,7 @@
         const RF_READY_BLUE = '#6aa9f0';      // light blue dot for Ready
         const RF_NOT_READY_RED = '#f08a8a';   // light red dot for Not Ready
         const RF_READY_GREEN = '#0b7a0b';
-        const RF_ASSOCIATE_BLUE = '#0a3d91';
+        const RF_ASSOCIATE_BLUE = '#5f6368';   // soft black for associate names
 
         function rfParseRgb(colorText) {
             const match = String(colorText || '').match(/rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)(?:[,\s/]+([\d.]+))?/i);
@@ -3350,7 +3350,7 @@
                     if (!/[a-z]/i.test(normalizeText(target.textContent))) continue;
                     for (const el of [target, ...target.querySelectorAll('*')]) {
                         el.style.setProperty('color', RF_ASSOCIATE_BLUE, 'important');
-                        el.style.setProperty('font-weight', '700', 'important');
+                        el.style.setProperty('font-weight', '400', 'important');
                     }
                 }
             }
@@ -3591,7 +3591,8 @@
         // Completely unstowed routes are skipped, because every package there is simply waiting.
 
         function isProblemSolveText(value) {
-            return /PROBLEM[\s_-]*SOLV/i.test(String(value || ''));
+            // Covers "Problem Solve Required", "Marked For Problem", PROBLEM_SOLVE_*, etc.
+            return /PROBLEM/i.test(String(value || ''));
         }
 
         function isMissingText(value) {
@@ -3613,6 +3614,13 @@
             const status = normalizeText(packageData.packageStatus || packageData.status || '').toUpperCase() || 'UNKNOWN';
 
             let problemSolve = isProblemSolveText(status);
+            if (!problemSolve) {
+                for (const [field, fieldValue] of Object.entries(packageData || {})) {
+                    if (!/status|state|reason|problem/i.test(field)) continue;
+                    if (typeof fieldValue === 'string' && isProblemSolveText(fieldValue)) { problemSolve = true; break; }
+                    if (typeof fieldValue === 'boolean' && fieldValue && /problem/i.test(field)) { problemSolve = true; break; }
+                }
+            }
             let problemSolveTime = 0;
             let problemSolveBy = '';
             let missingReason = '';
@@ -3735,7 +3743,7 @@
             }
             if (record.missing.length) {
                 lines.push('MISSING:');
-                for (const pkg of record.missing) lines.push(`  ${pkg.packageId}${pkg.missingReason ? ` — ${pkg.missingReason}` : ''}`);
+                for (const pkg of record.missing) lines.push(`  ${pkg.packageId} — ${pkg.status}${pkg.missingReason ? ` (${pkg.missingReason})` : ''}`);
             }
             if (record.other.length) {
                 lines.push('OTHER NOT-STOWED STATUS:');
@@ -6148,7 +6156,7 @@
         setInterval(() => {
             const el = document.getElementById('rfDiagText');
             if (!el) return;
-            const text = `v5.26.0 · station ${getStationCode() || '?'} · API ok ${rfDiag.apiOk} / fail ${rfDiag.apiFail} · ${rfDiag.lastStep} · key ${rfDiag.keySource || '?'} · type col ${rfDiag.typeColumn} · checks ${stagePackageIssueCache.size}` +
+            const text = `v5.26.1 · station ${getStationCode() || '?'} · API ok ${rfDiag.apiOk} / fail ${rfDiag.apiFail} · ${rfDiag.lastStep} · key ${rfDiag.keySource || '?'} · type col ${rfDiag.typeColumn} · checks ${stagePackageIssueCache.size}` +
                 (rfDiag.lastError ? ` · last error: ${rfDiag.lastError}` : '');
             if (el.textContent !== text) el.textContent = text;
         }, 1000);
