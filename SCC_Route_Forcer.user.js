@@ -2,7 +2,7 @@
 // @name         Amazon Logistics - Stage + Route Forcer
 // @namespace    http://tampermonkey.net/
 // @author       Kevin
-// @version      5.27.3
+// @version      5.27.4
 // @description  Route scanning with persistent scan criteria, package-type filtering, sortable/filterable learned Stage locations, corrected live stow progress, masthead visibility controls, native Route Details TBA hyperlinks, TBA QR and associate-photo hover tools, and optional Force Assign tools for Amazon Logistics Stage.
 // @updateURL    https://raw.githubusercontent.com/scc-tools-dev/stage-helper/main/SCC_Route_Forcer.user.js
 // @downloadURL  https://raw.githubusercontent.com/scc-tools-dev/stage-helper/main/SCC_Route_Forcer.user.js
@@ -26,7 +26,7 @@
     const ROUTE_HOST = 'ui.pvsna.last-mile.amazon.dev';
     const PACKAGE_HOST = 'ui.package-summary-na.last-mile.amazon.dev';
 
-    const RF_MESSAGE_SOURCE = 'amazon-route-forcer-v5.27.3-api';
+    const RF_MESSAGE_SOURCE = 'amazon-route-forcer-v5.27.4-api';
 
     const PACKAGE_AGENT_POLL_MS = 100;
     const ROUTE_AGENT_POLL_MS = 100;
@@ -1589,16 +1589,15 @@
     }
 
 
-    // ---- After a refresh, go back to Stage if that is where you were -------------------
+    // ---- After a refresh, always open Stage -------------------------------------------
     if (currentHost === 'logistics.amazon.com' && window.top === window) {
-        (function rfKeepStageOnRefresh() {
-            const LAST_KEY = 'rf.lastDashboardPath';
+        (function rfOpenStageOnRefresh() {
+            const STAGE_PATH = '/station/dashboard/stage';
+            const GUARD_KEY = 'rf.stageRedirectAt';
             const isStagePath = path => /\/station\/dashboard\/stage\/?$/i.test(path || '');
             let navType = '';
             try { navType = (performance.getEntriesByType('navigation')[0] || {}).type || ''; } catch (_) {}
-            let saved = '';
-            try { saved = sessionStorage.getItem(LAST_KEY) || ''; } catch (_) {}
-            let restoring = navType === 'reload' && isStagePath(saved);
+            if (navType !== 'reload') return;
 
             function clickStageLink() {
                 const candidates = Array.from(document.querySelectorAll('a, button, [role="link"], [role="menuitem"], li, span, div'))
@@ -1608,28 +1607,24 @@
                 return false;
             }
 
-            if (restoring) {
-                const startedAt = Date.now();
-                let clicked = false;
-                const timer = setInterval(() => {
-                    if (isStagePath(location.pathname) || Date.now() - startedAt > 15000) {
+            const startedAt = Date.now();
+            let clicked = false;
+            const timer = setInterval(() => {
+                if (isStagePath(location.pathname) && Date.now() - startedAt > 4000) { clearInterval(timer); return; }
+                if (Date.now() - startedAt > 15000) { clearInterval(timer); return; }
+                if (isStagePath(location.pathname)) return;      // keep watching a few seconds in case SCC redirects
+                if (!clicked && clickStageLink()) { clicked = true; return; }
+                // No menu link found: load the Stage address directly (once per 30 s, so it can never loop).
+                if (!clicked && Date.now() - startedAt > 3000) {
+                    let last = 0;
+                    try { last = Number(sessionStorage.getItem(GUARD_KEY) || 0); } catch (_) {}
+                    if (Date.now() - last > 30000) {
+                        try { sessionStorage.setItem(GUARD_KEY, String(Date.now())); } catch (_) {}
                         clearInterval(timer);
-                        restoring = false;
-                        return;
+                        location.assign(STAGE_PATH);
                     }
-                    if (!clicked && clickStageLink()) {
-                        clicked = true;
-                        rfLog('Refresh opened another page; switched back to Stage.');
-                    }
-                }, 500);
-            }
-
-            setInterval(() => {
-                if (restoring) return;
-                if (/\/station\/dashboard\//i.test(location.pathname)) {
-                    try { sessionStorage.setItem(LAST_KEY, location.pathname); } catch (_) {}
                 }
-            }, 1000);
+            }, 400);
         })();
     }
 
@@ -3216,7 +3211,7 @@
                     if (cells.length <= Math.max(routeIndex, progressIndex, statusIndex)) continue;
                     const routeCell = cells[routeIndex];
                     const anchor = Array.from(routeCell.querySelectorAll('a'))
-                        .find(a => /^[A-Z]+\d+$/i.test(normalizeText(a.textContent)) || /^[A-Z0-9]{8,}-\d{4}-\d{2}-\d{2}T[\d:]+Z$/i.test(normalizeText(a.textContent)));
+                        .find(a => /^[A-Z]+\d+$/i.test(normalizeText(a.textContent)));
                     const routeId = normalizeText(anchor?.textContent || '').toUpperCase();
                     if (!routeId) continue;
 
@@ -3387,7 +3382,37 @@
         }
 
         // ---- Associate tracking: who has the route now vs. who was unassigned ---------------
-        const rfRouteAssociates = new Map();   // key -> { current, previous: [] }
+        // key -> { current, previous: [], lastShown }. Kept in sessionStorage so a refresh keeps the history.
+        const RF_ASSOC_STORE_KEY = 'rf.routeAssociates.v1';
+        const rfRouteAssociates = new Map();
+        try {
+            const stored = JSON.parse(sessionStorage.getItem(RF_ASSOC_STORE_KEY) || '{}');
+            const cutoff = Date.now() - 16 * 60 * 60 * 1000;
+            for (const [key, value] of Object.entries(stored || {})) {
+                if (value && Number(value.updatedAt || 0) > cutoff) rfRouteAssociates.set(key, value);
+            }
+        } catch (_) {}
+        let rfAssocSaveTimer = null;
+        function saveRouteAssociates() {
+            if (rfAssocSaveTimer) return;
+            rfAssocSaveTimer = setTimeout(() => {
+                rfAssocSaveTimer = null;
+                try { sessionStorage.setItem(RF_ASSOC_STORE_KEY, JSON.stringify(Object.fromEntries(rfRouteAssociates))); } catch (_) {}
+            }, 1000);
+        }
+
+        function noteAssociate(key, login) {
+            // Any time the person on a route changes, the earlier person goes on the "unassigned" list.
+            if (!key || !login) return;
+            const record = rfRouteAssociates.get(key) || { current: '', previous: [], updatedAt: 0 };
+            if (record.current === login) return;
+            if (record.current && !record.previous.includes(record.current)) record.previous.push(record.current);
+            record.previous = record.previous.filter(name => name !== login);
+            record.current = login;
+            record.updatedAt = Date.now();
+            rfRouteAssociates.set(key, record);
+            saveRouteAssociates();
+        }
 
         function findRouteAssociate(data) {
             // Walk the route response (not the package/container lists) for an associate login.
@@ -3419,21 +3444,14 @@
 
         function rememberRouteAssociate(key, data) {
             const login = findRouteAssociate(data);
-            if (!login) return;
-            const record = rfRouteAssociates.get(key) || { current: '', previous: [] };
-            if (record.current && record.current !== login && !record.previous.includes(record.current)) {
-                record.previous.push(record.current);
-            }
-            record.previous = record.previous.filter(name => name !== login);
-            record.current = login;
-            rfRouteAssociates.set(key, record);
+            if (login) noteAssociate(key, login);
         }
 
         function routeKeyForRow(row, routeIndex) {
             const routeCell = row.children[routeIndex];
             if (!routeCell) return '';
             const anchor = Array.from(routeCell.querySelectorAll('a'))
-                .find(a => /^[A-Z]+\d+$/i.test(normalizeText(a.textContent)) || /^[A-Z0-9]{8,}-\d{4}-\d{2}-\d{2}T[\d:]+Z$/i.test(normalizeText(a.textContent)));
+                .find(a => /^[A-Z]+\d+$/i.test(normalizeText(a.textContent)) || /^\S{12,}$/.test(normalizeText(a.textContent)));
             const routeId = normalizeText(anchor?.textContent || '').toUpperCase();
             const guidElement = routeCell.querySelector('[data-expand-link]') || row.querySelector('[data-expand-link]');
             const guid = normalizeText(guidElement?.getAttribute('data-expand-link') || '');
@@ -3444,11 +3462,24 @@
             for (const row of table.querySelectorAll('tbody tr')) {
                 const cell = row.children[associateIndex];
                 if (!cell) continue;
-                const record = rfRouteAssociates.get(routeKeyForRow(row, routeIndex));
+                const rowKey = routeKeyForRow(row, routeIndex);
                 let extra = cell.querySelector('[data-rf-assoc]');
                 const shownLogin = normalizeAssociateLogin(Array.from(cell.childNodes)
                     .filter(node => !(node.nodeType === 1 && node.hasAttribute('data-rf-assoc')))
                     .map(node => node.textContent).join(' '));
+                // The Stage table itself changes name when someone else takes the route.
+                if (rowKey && shownLogin) {
+                    const known = rfRouteAssociates.get(rowKey);
+                    if (!known || (known.lastShown !== shownLogin)) {
+                        if (!known || !known.current || known.lastShown) noteAssociate(rowKey, shownLogin);
+                        else if (shownLogin !== known.current && !known.previous.includes(shownLogin)) {
+                            known.previous.push(shownLogin);   // table still shows the earlier person
+                        }
+                        const updated = rfRouteAssociates.get(rowKey);
+                        if (updated) { updated.lastShown = shownLogin; saveRouteAssociates(); }
+                    }
+                }
+                const record = rfRouteAssociates.get(rowKey);
 
                 // Red = unassigned earlier, Blue = has the route now (from Route Details).
                 const red = new Set(record ? record.previous : []);
@@ -3478,16 +3509,21 @@
                     if (extra) extra.remove();
                     continue;
                 }
+                // Earlier people go in front of the current name: "old (red) → current".
+                const before = Boolean(shownLogin && record && shownLogin === record.current);
+                if (extra && extra.getAttribute('data-rf-pos') !== (before ? 'before' : 'after')) { extra.remove(); extra = null; }
                 if (!extra) {
                     extra = document.createElement('span');
                     extra.setAttribute('data-rf-assoc', '1');
-                    extra.style.marginLeft = '6px';
+                    extra.setAttribute('data-rf-pos', before ? 'before' : 'after');
                     extra.style.whiteSpace = 'nowrap';
-                    cell.appendChild(extra);
+                    if (before) { extra.style.marginRight = '6px'; cell.insertBefore(extra, cell.firstChild); }
+                    else { extra.style.marginLeft = '6px'; cell.appendChild(extra); }
                 }
-                if (extra.getAttribute('data-rf-html') !== html) {
-                    extra.innerHTML = (shownLogin ? '→ ' : '') + html;
-                    extra.setAttribute('data-rf-html', html);
+                const fullHtml = before ? `${html} →` : `${shownLogin ? '→ ' : ''}${html}`;
+                if (extra.getAttribute('data-rf-html') !== fullHtml) {
+                    extra.innerHTML = fullHtml;
+                    extra.setAttribute('data-rf-html', fullHtml);
                 }
                 extra.title = 'Red = unassigned earlier · last name = staging the route now (from Route Details)';
             }
@@ -3592,25 +3628,44 @@
 
         // ---- Long rush route IDs -> "1H" ----------------------------------------------------
         function showOneHourRouteLabels(table, routeIndex) {
-            if (!document.getElementById('rf-1h-style')) {
-                const style = document.createElement('style');
-                style.id = 'rf-1h-style';
-                style.textContent = `a[data-rf-1h]{font-size:0 !important;}
-                    a[data-rf-1h]::after{content:'1H';font-size:13px;font-weight:700;color:#fff;background:#c2410c;border-radius:9px;padding:1px 8px;}`;
-                (document.head || document.documentElement).appendChild(style);
-            }
             for (const row of table.querySelectorAll('tbody tr')) {
                 const cell = row.children[routeIndex];
                 if (!cell) continue;
-                for (const anchor of cell.querySelectorAll('a')) {
+                // Route ID is normally a link; fall back to any text-only element in the cell.
+                const routeEls = cell.querySelectorAll('a').length
+                    ? Array.from(cell.querySelectorAll('a')).filter(a => !a.closest('[data-rf-1h-tag]'))
+                    : Array.from(cell.querySelectorAll('span, div, p')).filter(el => !el.children.length && !el.hasAttribute('data-rf-3h') && !el.hasAttribute('data-rf-1h-tag'));
+                for (const anchor of routeEls) {
                     const text = normalizeText(anchor.textContent);
-                    const isLong = /^[A-Z0-9]{8,}-\d{4}-\d{2}-\d{2}T[\d:]+Z$/i.test(text);
-                    if (isLong && !anchor.hasAttribute('data-rf-1h')) {
-                        anchor.setAttribute('data-rf-1h', '1');
-                        anchor.title = text;
-                    } else if (!isLong && anchor.hasAttribute('data-rf-1h')) {
-                        anchor.removeAttribute('data-rf-1h');
+
+                    // Long route IDs (12+ characters, e.g. amzn1.flex..., ...OVERFLOW...) = 1-hour routes:
+                    // hide the long text and show an orange "1H" tag that opens the same route.
+                    const isLong = /^\S{12,}$/.test(text);
+                    let oneHourTag = anchor.nextElementSibling && anchor.nextElementSibling.hasAttribute('data-rf-1h-tag') ? anchor.nextElementSibling : null;
+                    if (isLong) {
+                        if (anchor.style.display !== 'none') {
+                            anchor.setAttribute('data-rf-1h', '1');
+                            anchor.style.setProperty('display', 'none', 'important');
+                        }
+                        if (!oneHourTag) {
+                            oneHourTag = document.createElement('span');
+                            oneHourTag.setAttribute('data-rf-1h-tag', '1');
+                            oneHourTag.textContent = '1H';
+                            Object.assign(oneHourTag.style, {
+                                display: 'inline-block', fontSize: '13px', fontWeight: '700', color: '#fff',
+                                background: '#c2410c', borderRadius: '9px', padding: '1px 8px', cursor: 'pointer'
+                            });
+                            oneHourTag.addEventListener('click', event => { event.preventDefault(); anchor.click(); });
+                            anchor.insertAdjacentElement('afterend', oneHourTag);
+                        }
+                        oneHourTag.title = text;
+                        continue;
                     }
+                    if (anchor.hasAttribute('data-rf-1h')) {
+                        anchor.removeAttribute('data-rf-1h');
+                        anchor.style.removeProperty('display');
+                    }
+                    if (oneHourTag) oneHourTag.remove();
 
                     // Routes starting with Z are 3-hour routes: show "ZR81 - (3H)".
                     const isThreeHour = /^Z[A-Z]*\d+$/i.test(text);
@@ -3623,6 +3678,39 @@
                         anchor.insertAdjacentElement('afterend', tag);
                     } else if (!isThreeHour && tag) {
                         tag.remove();
+                    }
+                }
+            }
+        }
+
+        // ---- Column widths: narrower Duration / Stage Time, wider Associate -----------------
+        const RF_COLUMN_WIDTHS = [
+            { match: h => h.includes('duration'), width: '90px' },
+            { match: h => h.includes('stage time'), width: '120px' },
+            { match: h => h.replace(/[^a-z]/g, '') === 'associate', width: '230px', min: true }
+        ];
+
+        function applyColumnWidths(table, headers) {
+            const headerRows = Array.from(table.querySelectorAll('thead tr'));
+            for (const rule of RF_COLUMN_WIDTHS) {
+                const index = headers.findIndex(rule.match);
+                if (index < 0) continue;
+                for (const headerRow of headerRows) {
+                    const th = headerRow.children[index];
+                    if (!th || th.getAttribute('data-rf-width') === rule.width) continue;
+                    th.setAttribute('data-rf-width', rule.width);
+                    // Header titles stay on one line; the column never gets narrower than its title.
+                    th.style.setProperty('white-space', 'nowrap', 'important');
+                    if (rule.min) th.style.setProperty('min-width', rule.width, 'important');
+                    else th.style.setProperty('width', rule.width, 'important');
+                    // The search box above each column sets its width, so size it to the column.
+                    for (const input of th.querySelectorAll('input, select')) {
+                        input.style.setProperty('width', '100%', 'important');
+                        input.style.setProperty('min-width', '0', 'important');
+                        input.style.setProperty('box-sizing', 'border-box', 'important');
+                    }
+                    for (const wrapper of th.querySelectorAll('div, span')) {
+                        if (wrapper.querySelector('input, select')) wrapper.style.setProperty('min-width', '0', 'important');
                     }
                 }
             }
@@ -3648,6 +3736,7 @@
                     try { showOneHourRouteLabels(table, routeIdIndex); } catch (_) {}
                 }
                 try { applyStageTimingAlerts(table, headers); } catch (_) {}
+                try { applyColumnWidths(table, headers); } catch (_) {}
                 if (statusIndex < 0) continue;
 
                 for (const row of table.querySelectorAll('tbody tr')) {
@@ -4053,7 +4142,7 @@
                     if (cells.length <= Math.max(routeIndex, typeIndex)) continue;
                     const routeCell = cells[routeIndex];
                     const anchor = Array.from(routeCell.querySelectorAll('a'))
-                        .find(a => /^[A-Z]+\d+$/i.test(normalizeText(a.textContent)) || /^[A-Z0-9]{8,}-\d{4}-\d{2}-\d{2}T[\d:]+Z$/i.test(normalizeText(a.textContent)));
+                        .find(a => /^[A-Z]+\d+$/i.test(normalizeText(a.textContent)));
                     const routeId = normalizeText(anchor?.textContent || '').toUpperCase();
                     const guidElement = routeCell.querySelector('[data-expand-link]') || row.querySelector('[data-expand-link]');
                     const guid = normalizeText(guidElement?.getAttribute('data-expand-link') || '');
@@ -6439,7 +6528,7 @@
         setInterval(() => {
             const el = document.getElementById('rfDiagText');
             if (!el) return;
-            const text = `v5.27.3 · station ${getStationCode() || '?'} · API ok ${rfDiag.apiOk} / fail ${rfDiag.apiFail} · ${rfDiag.lastStep} · key ${rfDiag.keySource || '?'} · assoc ${rfDiag.assocSource || '?'} · type col ${rfDiag.typeColumn} · checks ${stagePackageIssueCache.size}` +
+            const text = `v5.27.4 · station ${getStationCode() || '?'} · API ok ${rfDiag.apiOk} / fail ${rfDiag.apiFail} · ${rfDiag.lastStep} · key ${rfDiag.keySource || '?'} · assoc ${rfDiag.assocSource || '?'} · type col ${rfDiag.typeColumn} · checks ${stagePackageIssueCache.size}` +
                 (rfDiag.lastError ? ` · last error: ${rfDiag.lastError}` : '');
             if (el.textContent !== text) el.textContent = text;
         }, 1000);
