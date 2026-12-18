@@ -2,7 +2,7 @@
 // @name         Amazon Logistics - Stage + Route Forcer
 // @namespace    http://tampermonkey.net/
 // @author       Kevin
-// @version      5.27.4
+// @version      5.27.5
 // @description  Route scanning with persistent scan criteria, package-type filtering, sortable/filterable learned Stage locations, corrected live stow progress, masthead visibility controls, native Route Details TBA hyperlinks, TBA QR and associate-photo hover tools, and optional Force Assign tools for Amazon Logistics Stage.
 // @updateURL    https://raw.githubusercontent.com/scc-tools-dev/stage-helper/main/SCC_Route_Forcer.user.js
 // @downloadURL  https://raw.githubusercontent.com/scc-tools-dev/stage-helper/main/SCC_Route_Forcer.user.js
@@ -26,7 +26,7 @@
     const ROUTE_HOST = 'ui.pvsna.last-mile.amazon.dev';
     const PACKAGE_HOST = 'ui.package-summary-na.last-mile.amazon.dev';
 
-    const RF_MESSAGE_SOURCE = 'amazon-route-forcer-v5.27.4-api';
+    const RF_MESSAGE_SOURCE = 'amazon-route-forcer-v5.27.5-api';
 
     const PACKAGE_AGENT_POLL_MS = 100;
     const ROUTE_AGENT_POLL_MS = 100;
@@ -3415,59 +3415,50 @@
         }
 
         function findRouteAssociate(data) {
-            // Walk the route response (not the package/container lists) for an associate login.
+            // Collect every associate login in the Route Details response, in page order
+            // (e.g. "kimcontr hajarizs"): the last one has the route now, earlier ones were unassigned.
             const skipKeys = /^(containers|packages|items|carts|bags|history|packageHistory)$/i;
-            const queue = [{ value: data, depth: 0, key: '' }];
+            const isAssocKey = k => /associate|assignee|assigned|picker|stager/i.test(k) || (rfLearnedAssocKey && k === rfLearnedAssocKey);
+            const found = [];
+            let source = '';
+            const add = (login, where) => {
+                if (!login) return;
+                if (found[found.length - 1] !== login) found.push(login);
+                if (!source) source = where;
+            };
+            const fromValue = (v, where) => {
+                if (typeof v === 'string') {
+                    for (const part of v.trim().split(/[\s,]+/)) add(normalizeAssociateLogin(part), where);
+                } else if (Array.isArray(v)) {
+                    v.forEach(item => fromValue(item, `${where}[]`));
+                } else if (v && typeof v === 'object') {
+                    for (const field of ['login', 'alias', 'employeeLogin', 'associateLogin', 'emailId', 'email', 'userId', 'id', 'name']) {
+                        if (typeof v[field] === 'string') { fromValue(v[field], `${where}.${field}`); break; }
+                    }
+                }
+            };
             const seen = new Set();
-            while (queue.length) {
-                const { value, depth, key } = queue.shift();
-                if (!value || typeof value !== 'object' || seen.has(value) || depth > 4) continue;
+            const walk = (value, path, depth) => {
+                if (!value || typeof value !== 'object' || seen.has(value) || depth > 6) return;
                 seen.add(value);
                 for (const [k, v] of Object.entries(value)) {
                     if (skipKeys.test(k)) continue;
-                    if (/associate|assignee|assigned|picker|stager/i.test(k) || (rfLearnedAssocKey && k === rfLearnedAssocKey)) {
-                        // Route Details can list several people in order, e.g. "kimcontr hajarizs":
-                        // the last one has the route now, the earlier ones were unassigned.
-                        if (Array.isArray(v)) {
-                            const logins = v.map(item => {
-                                if (typeof item === 'string') return normalizeAssociateLogin(item);
-                                if (item && typeof item === 'object') {
-                                    for (const field of ['login', 'alias', 'employeeLogin', 'associateLogin', 'userId', 'id', 'name']) {
-                                        const login = typeof item[field] === 'string' ? normalizeAssociateLogin(item[field]) : null;
-                                        if (login) return login;
-                                    }
-                                }
-                                return null;
-                            }).filter(Boolean);
-                            if (logins.length) {
-                                rfDiag.assocSource = `${key ? key + '.' : ''}${k}[]`;
-                                rfLastAssociateList = logins;
-                                return logins[logins.length - 1];
-                            }
-                            continue;
-                        }
-                        if (typeof v === 'string' && /\s/.test(v.trim())) {
-                            const logins = v.trim().split(/[\s,]+/).map(normalizeAssociateLogin).filter(Boolean);
-                            if (logins.length > 1) {
-                                rfDiag.assocSource = `${key ? key + '.' : ''}${k}`;
-                                rfLastAssociateList = logins;
-                                return logins[logins.length - 1];
-                            }
-                        }
-                        if (typeof v === 'string') {
-                            const login = normalizeAssociateLogin(v);
-                            if (login) { rfDiag.assocSource = `${key ? key + '.' : ''}${k}`; return login; }
-                        } else if (v && typeof v === 'object' && !Array.isArray(v)) {
-                            for (const field of ['login', 'alias', 'employeeLogin', 'associateLogin', 'userId', 'id', 'name']) {
-                                const login = typeof v[field] === 'string' ? normalizeAssociateLogin(v[field]) : null;
-                                if (login) { rfDiag.assocSource = `${key ? key + '.' : ''}${k}.${field}`; return login; }
-                            }
-                        }
-                    }
-                    if (v && typeof v === 'object') queue.push({ value: v, depth: depth + 1, key: k });
+                    if (isAssocKey(k)) fromValue(v, path ? `${path}.${k}` : k);
+                    else if (v && typeof v === 'object') walk(v, path ? `${path}.${k}` : k, depth + 1);
                 }
+            };
+            walk(data, '', 0);
+            if (!found.length) return null;
+            // keep order, drop repeats (a person can appear twice in the response)
+            const ordered = [];
+            for (const login of found) {
+                const at = ordered.indexOf(login);
+                if (at >= 0) ordered.splice(at, 1);
+                ordered.push(login);
             }
-            return null;
+            rfDiag.assocSource = `${rfLearnedAssocKey ? 'learned:' : ''}${source}${ordered.length > 1 ? ` (${ordered.length} people)` : ''}`;
+            rfLastAssociateList = ordered;
+            return ordered[ordered.length - 1];
         }
 
         let rfLastAssociateList = null;
@@ -6602,7 +6593,7 @@
         setInterval(() => {
             const el = document.getElementById('rfDiagText');
             if (!el) return;
-            const text = `v5.27.4 · station ${getStationCode() || '?'} · API ok ${rfDiag.apiOk} / fail ${rfDiag.apiFail} · ${rfDiag.lastStep} · key ${rfDiag.keySource || '?'} · assoc ${rfDiag.assocSource || '?'} · type col ${rfDiag.typeColumn} · checks ${stagePackageIssueCache.size}` +
+            const text = `v5.27.5 · station ${getStationCode() || '?'} · API ok ${rfDiag.apiOk} / fail ${rfDiag.apiFail} · ${rfDiag.lastStep} · key ${rfDiag.keySource || '?'} · assoc ${rfDiag.assocSource || '?'} · type col ${rfDiag.typeColumn} · checks ${stagePackageIssueCache.size}` +
                 (rfDiag.lastError ? ` · last error: ${rfDiag.lastError}` : '');
             if (el.textContent !== text) el.textContent = text;
         }, 1000);
