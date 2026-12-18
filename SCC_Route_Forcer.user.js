@@ -3425,7 +3425,35 @@
                 seen.add(value);
                 for (const [k, v] of Object.entries(value)) {
                     if (skipKeys.test(k)) continue;
-                    if (/associate|assignee|picker|stager/i.test(k)) {
+                    if (/associate|assignee|assigned|picker|stager/i.test(k) || (rfLearnedAssocKey && k === rfLearnedAssocKey)) {
+                        // Route Details can list several people in order, e.g. "kimcontr hajarizs":
+                        // the last one has the route now, the earlier ones were unassigned.
+                        if (Array.isArray(v)) {
+                            const logins = v.map(item => {
+                                if (typeof item === 'string') return normalizeAssociateLogin(item);
+                                if (item && typeof item === 'object') {
+                                    for (const field of ['login', 'alias', 'employeeLogin', 'associateLogin', 'userId', 'id', 'name']) {
+                                        const login = typeof item[field] === 'string' ? normalizeAssociateLogin(item[field]) : null;
+                                        if (login) return login;
+                                    }
+                                }
+                                return null;
+                            }).filter(Boolean);
+                            if (logins.length) {
+                                rfDiag.assocSource = `${key ? key + '.' : ''}${k}[]`;
+                                rfLastAssociateList = logins;
+                                return logins[logins.length - 1];
+                            }
+                            continue;
+                        }
+                        if (typeof v === 'string' && /\s/.test(v.trim())) {
+                            const logins = v.trim().split(/[\s,]+/).map(normalizeAssociateLogin).filter(Boolean);
+                            if (logins.length > 1) {
+                                rfDiag.assocSource = `${key ? key + '.' : ''}${k}`;
+                                rfLastAssociateList = logins;
+                                return logins[logins.length - 1];
+                            }
+                        }
                         if (typeof v === 'string') {
                             const login = normalizeAssociateLogin(v);
                             if (login) { rfDiag.assocSource = `${key ? key + '.' : ''}${k}`; return login; }
@@ -3442,9 +3470,49 @@
             return null;
         }
 
+        let rfLastAssociateList = null;
+        let rfLearnedAssocKey = '';
+        const rfLastRouteData = new Map();   // route key -> latest Route Details response (for learning)
+
+        // If the associate field has an unexpected name, find where the name shown in the
+        // Stage table appears in the Route Details response and remember that field name.
+        function learnAssociateKey(data, login) {
+            if (!data || !login || rfLearnedAssocKey) return;
+            const stack = [{ value: data, key: '', parentKey: '' }];
+            const seen = new Set();
+            while (stack.length) {
+                const { value, key, parentKey } = stack.pop();
+                if (typeof value === 'string') {
+                    if (normalizeAssociateLogin(value) === login || value.split(/[\s,]+/).map(normalizeAssociateLogin).includes(login)) {
+                        const learned = /^\d+$/.test(key) ? parentKey : key;
+                        if (learned && !/^(containers|packages|label|id)$/i.test(learned)) {
+                            rfLearnedAssocKey = learned;
+                            rfDiag.assocSource = `learned:${learned}`;
+                        }
+                        return;
+                    }
+                    continue;
+                }
+                if (!value || typeof value !== 'object' || seen.has(value)) continue;
+                seen.add(value);
+                for (const [k, v] of Object.entries(value)) {
+                    if (/^(containers|packages|items|packageHistory|history)$/i.test(k)) continue;
+                    stack.push({ value: v, key: k, parentKey: key });
+                }
+            }
+        }
+
         function rememberRouteAssociate(key, data) {
+            rfLastAssociateList = null;
+            rfLastRouteData.set(key, data);
+            if (rfLastRouteData.size > 80) rfLastRouteData.delete(rfLastRouteData.keys().next().value);
             const login = findRouteAssociate(data);
-            if (login) noteAssociate(key, login);
+            if (!login) return;
+            // If Route Details lists everyone who had the route, replay them in order.
+            if (Array.isArray(rfLastAssociateList) && rfLastAssociateList.length > 1) {
+                for (const earlier of rfLastAssociateList.slice(0, -1)) noteAssociate(key, earlier);
+            }
+            noteAssociate(key, login);
         }
 
         function routeKeyForRow(row, routeIndex) {
@@ -3467,6 +3535,12 @@
                 const shownLogin = normalizeAssociateLogin(Array.from(cell.childNodes)
                     .filter(node => !(node.nodeType === 1 && node.hasAttribute('data-rf-assoc')))
                     .map(node => node.textContent).join(' '));
+                if (rowKey && shownLogin && !rfLearnedAssocKey && rfLastRouteData.has(rowKey)) {
+                    try {
+                        learnAssociateKey(rfLastRouteData.get(rowKey), shownLogin);
+                        if (rfLearnedAssocKey) rememberRouteAssociate(rowKey, rfLastRouteData.get(rowKey));
+                    } catch (_) {}
+                }
                 // The Stage table itself changes name when someone else takes the route.
                 if (rowKey && shownLogin) {
                     const known = rfRouteAssociates.get(rowKey);
